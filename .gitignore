@@ -1,0 +1,21 @@
+# Dataset
+dataset/
+
+# Drivers
+arducam/
+
+# Ambiente virtual
+venv/
+
+# Modelos treinados
+models/
+
+# Cache Python
+__pycache__/
+*.py[cod]
+
+# VSCode
+.vscode/
+
+# Logs
+*.log
