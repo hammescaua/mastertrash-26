@@ -1,42 +1,62 @@
 """
 camera/capture.py
 
-Captura imagens usando Picamera2 (Arducam IMX519 16MP no Raspberry Pi 5).
+Captura imagens usando rpicam-vid (Arducam IMX519 16MP no Raspberry Pi 5).
 
-Formato XBGR8888 no modo binned 2328x1748 — mesmo modo do rpicam-hello.
-Garante campo visual completo (sem zoom) e cores corretas (sem cvtColor).
+Usa o sensor inteiro do IMX519 para manter o maior campo de visao possivel,
+com stream 4:3 YUV420 e autofocus continuo rapido.
 """
 
-import numpy as np
-import cv2
+import subprocess
 import time
 from pathlib import Path
-from picamera2 import Picamera2
+
+import cv2
+import numpy as np
+
 from utils.logger import log, log_error
 
-# Resolução binned do sensor IMX519 (metade do sensor físico, sem crop)
-SENSOR_SIZE = (2328, 1748)
+PREVIEW_W, PREVIEW_H = 1280, 960
+FULL_SENSOR_MODE = "4656:3496"
+FULL_SENSOR_ROI = "0,0,1,1"
+AUTOFOCUS_SPEED = "fast"
+CAMERA_SETTLE_SECONDS = 1
+FRAME_SIZE = PREVIEW_W * PREVIEW_H + (PREVIEW_W * PREVIEW_H // 2)
+
+
+def build_rpicam_vid_cmd() -> list[str]:
+    return [
+        "rpicam-vid",
+        "-t", "0",
+        "--width", str(PREVIEW_W),
+        "--height", str(PREVIEW_H),
+        "--codec", "yuv420",
+        "--nopreview",
+        "--autofocus-mode", "continuous",
+        "--autofocus-speed", AUTOFOCUS_SPEED,
+        "--mode", FULL_SENSOR_MODE,
+        "--roi", FULL_SENSOR_ROI,
+        "-o", "-",
+    ]
 
 
 class CameraCapture:
-    def __init__(self, model_input_size: tuple = (224, 224)):
-        self.model_input_size = model_input_size  # tamanho de entrada do TFLite
-        self.camera = None
+    def __init__(self, image_size: tuple = (224, 224)):
+        self.model_input_size = image_size  # tamanho de entrada do TFLite
+        self.pipe: subprocess.Popen | None = None
 
     def initialize(self) -> bool:
         try:
-            self.camera = Picamera2()
-
-            config = self.camera.create_preview_configuration(
-                main={"size": SENSOR_SIZE, "format": "XBGR8888"},
-                controls={"FrameRate": 15},
+            self.pipe = subprocess.Popen(
+                build_rpicam_vid_cmd(),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                bufsize=10**6,
             )
-            self.camera.configure(config)
-            self.camera.start()
 
-            log("Aguardando AWB estabilizar...")
-            time.sleep(3)
-            log("Câmera inicializada.")
+            log("Aguardando câmera estabilizar...")
+            time.sleep(CAMERA_SETTLE_SECONDS)
+            log("Câmera inicializada com rpicam-vid.")
             return True
 
         except Exception as e:
@@ -48,19 +68,25 @@ class CameraCapture:
         Retorna imagem RGB (H, W, 3) no tamanho do modelo, pronta para TFLite.
 
         Pipeline:
-          XBGR8888 (4ch) → [:,:,:3] → BGR (3ch) → resize → RGB (para modelo)
+          rpicam-vid YUV420 full-sensor -> RGB -> resize para o classificador
         """
-        if not self.camera:
+        if not self.pipe or not self.pipe.stdout:
             log_error("Câmera não inicializada.")
             return None
         try:
-            raw  = self.camera.capture_array()           # (1748, 2328, 4) XBGR
-            bgr  = raw[:, :, :3]                         # descarta canal X → BGR
+            raw_image = self.pipe.stdout.read(FRAME_SIZE)
+            if len(raw_image) != FRAME_SIZE:
+                log_error("Frame incompleto recebido da câmera.")
+                return None
+
+            yuv = np.frombuffer(raw_image, dtype=np.uint8).reshape(
+                (PREVIEW_H + PREVIEW_H // 2, PREVIEW_W)
+            )
+            rgb = cv2.cvtColor(yuv, cv2.COLOR_YUV2RGB_I420)
             w, h = self.model_input_size
-            resized = cv2.resize(bgr, (w, h))            # reduz para entrada do modelo
-            rgb     = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)  # BGR → RGB para TFLite
+            resized = cv2.resize(rgb, (w, h))            # reduz para entrada do modelo
             log("Imagem capturada.")
-            return rgb
+            return resized
         except Exception as e:
             log_error(f"Erro ao capturar imagem: {e}")
             return None
@@ -77,6 +103,12 @@ class CameraCapture:
             log_error(f"Erro ao salvar debug: {e}")
 
     def stop(self):
-        if self.camera:
-            self.camera.stop()
+        if self.pipe:
+            self.pipe.terminate()
+            try:
+                self.pipe.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self.pipe.kill()
+                self.pipe.wait()
+            self.pipe = None
             log("Câmera encerrada.")

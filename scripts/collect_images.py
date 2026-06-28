@@ -1,196 +1,281 @@
 """
+
 scripts/collect_images.py
 
+
+
 Coleta imagens para o dataset da Master Trash usando
-Raspberry Pi 5 + Arducam IMX519 16MP (Picamera2).
+
+Raspberry Pi 5 + Arducam IMX519 16MP.
+
+
 
 Teclas:
-    1 ou P -> seleciona paper
-    2 ou L -> seleciona plastic
-    3 ou M -> seleciona metal
-    4 ou O -> seleciona organic
-    SPACE  -> salva imagem da classe selecionada
-    Q      -> sair
+
+    1 -> seleciona organico
+
+    2 -> seleciona rejeito
+
+    3 -> seleciona reciclavel
+
+    4 -> seleciona reciclavel_seco
+
+    SPACE -> tira a foto oficial na hora
+
+    Q -> sair
+
 """
 
+
+
 import cv2
+
 import os
-import time
+
+import subprocess
+
+import numpy as np
+
 from pathlib import Path
-from picamera2 import Picamera2
+
+
 
 # =============================================================================
+
 # CONFIGURAÇÕES
+
 # =============================================================================
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-BASE_DIR     = PROJECT_ROOT / "dataset" / "raw"
+BASE_DIR = Path("/home/caua/dataset")
 
-CLASSES = ["paper", "plastic", "metal", "organic"]
+CLASSES = ["organico", "rejeito", "reciclavel", "reciclavel_seco"]
+
+
 
 SELECT_MAP = {
-    ord("1"): "paper",
-    ord("p"): "paper",
-    ord("2"): "plastic",
-    ord("l"): "plastic",
-    ord("3"): "metal",
-    ord("m"): "metal",
-    ord("4"): "organic",
-    ord("o"): "organic",
+
+    ord("1"): "organico",
+
+    ord("2"): "rejeito",
+
+    ord("3"): "reciclavel",
+
+    ord("4"): "reciclavel_seco",
+
 }
 
-# Resolução binned do sensor (mesmo modo que rpicam-hello usa)
-# Usa sensor completo e reduz 2x — sem crop, sem zoom, cores corretas
-SENSOR_SIZE  = (2328, 1748)
-DISPLAY_SIZE = (1280, 720)   # tamanho da janela OpenCV (resize em software)
-
-COLOR_TITLE    = (0, 255, 255)
-COLOR_WHITE    = (255, 255, 255)
-COLOR_SELECTED = (0, 255, 0)
-COLOR_SAVED    = (0, 200, 255)
-COLOR_WARN     = (0, 100, 255)
 
 
-# =============================================================================
-# CÂMERA
-# =============================================================================
+# O IMX519 tem sensor 4:3. Mantemos o preview em 4:3, mas forçamos
+# o modo full-sensor no rpicam para ter o maior campo de visão possível.
+PREVIEW_W, PREVIEW_H = 1280, 960
+FULL_SENSOR_MODE = "4656:3496"
+FULL_SENSOR_ROI = "0,0,1,1"
+AUTOFOCUS_SPEED = "fast"
+CAPTURE_TIMEOUT_MS = "700"
 
-def init_camera() -> Picamera2:
-    """
-    Captura em XBGR8888 no modo binned 2328x1748 (igual ao rpicam-hello).
-    Isso evita crop do sensor (zoom) e entrega cores corretas.
-    """
-    picam2 = Picamera2()
-
-    config = picam2.create_preview_configuration(
-        main={"size": SENSOR_SIZE, "format": "XBGR8888"},
-        controls={"FrameRate": 15},
-    )
-    picam2.configure(config)
-    picam2.start()
-
-    print("Aguardando AWB estabilizar...")
-    time.sleep(3)
-    print("Câmera pronta.\n")
-
-    return picam2
-
-
-def capture_frame(picam2: Picamera2):
-    """
-    Retorna frame BGR pronto para o OpenCV.
-    XBGR8888 tem 4 canais: X, B, G, R → descartamos o X com [:, :, :3].
-    Resultado: BGR sem nenhum cvtColor.
-    """
-    frame = picam2.capture_array()   # shape (1748, 2328, 4) — XBGR8888
-    bgr   = frame[:, :, :3]          # descarta canal X → BGR (1748, 2328, 3)
-    return bgr
 
 
 # =============================================================================
-# DATASET
+
+# FUNÇÃO DE CAPTURA (FOTO REAL)
+
 # =============================================================================
 
-def count_existing(class_name: str) -> int:
+def capturar_foto_real(class_name: str):
+
     folder = BASE_DIR / class_name
-    if not folder.exists():
-        return 0
-    return len(list(folder.glob("*.jpg")))
 
-
-def save_image(frame_bgr, class_name: str) -> str:
-    folder = BASE_DIR / class_name
     folder.mkdir(parents=True, exist_ok=True)
-    count    = count_existing(class_name) + 1
+
+    
+
+    # Conta quantos arquivos já existem para dar o número correto
+
+    count = len(list(folder.glob("*.jpg"))) + 1
+
     filename = folder / f"{class_name}_{count:04d}.jpg"
-    cv2.imwrite(str(filename), frame_bgr)  # salva em resolução total (2328x1748)
-    return str(filename)
+
+    
+
+    print(f"\n[CÂMERA] Focando e capturando alta resolução para {class_name}...")
+
+    
+
+    try:
+
+        # Captura usando sensor inteiro e autofocus mais rapido.
+
+        subprocess.run([
+
+            "rpicam-still",
+
+            "-o", str(filename),
+
+            "--timeout", CAPTURE_TIMEOUT_MS,
+
+            "--roi", FULL_SENSOR_ROI,
+
+            "--autofocus-mode", "auto",
+
+            "--autofocus-speed", AUTOFOCUS_SPEED,
+
+            "--nopreview"
+
+        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        print(f"[OK] Salvo com sucesso: {filename.name}")
+
+    except subprocess.CalledProcessError as e:
+
+        print("[ERRO] Falha ao capturar imagem:", e)
+
 
 
 # =============================================================================
-# HUD
-# =============================================================================
 
-def draw_hud(display, selected_class, counts, saved_message, message_timer):
-    h = display.shape[0]
+# LOOP PRINCIPAL
 
-    cv2.putText(display, "MASTER TRASH - DATASET COLLECTOR",
-                (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.75, COLOR_TITLE, 2)
-
-    y = 65
-    for name in CLASSES:
-        marker = ">>>" if name == selected_class else "   "
-        color  = COLOR_SELECTED if name == selected_class else COLOR_WHITE
-        cv2.putText(display, f"{marker} {name.upper()}: {counts[name]}",
-                    (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.65, color, 2)
-        y += 28
-
-    if selected_class:
-        cv2.putText(display,
-                    f"[SPACE] salvar como {selected_class.upper()}",
-                    (10, y + 15), cv2.FONT_HERSHEY_SIMPLEX, 0.65, COLOR_SELECTED, 2)
-    else:
-        cv2.putText(display,
-                    "Selecione: 1=paper  2=plastic  3=metal  4=organic",
-                    (10, y + 15), cv2.FONT_HERSHEY_SIMPLEX, 0.55, COLOR_WARN, 2)
-
-    if saved_message and message_timer > 0:
-        cv2.putText(display, saved_message,
-                    (10, h - 20), cv2.FONT_HERSHEY_SIMPLEX, 0.7, COLOR_SAVED, 2)
-
-
-# =============================================================================
-# MAIN
 # =============================================================================
 
 def main():
-    print("\n=== MASTER TRASH - COLETA DE IMAGENS ===")
-    print("1/P=PAPER  2/L=PLASTIC  3/M=METAL  4/O=ORGANIC")
-    print("SPACE=SALVAR  Q=SAIR\n")
 
-    picam2 = init_camera()
+    selected_class = CLASSES[0] # Começa com 'organico' selecionado por padrão
 
-    selected_class = None
-    saved_message  = ""
-    message_timer  = 0
+    
+
+    # Preview em 4:3 vindo do sensor inteiro, sem viewfinder fixo/cortado.
+
+    cmd = [
+
+        "rpicam-vid",
+
+        "-t", "0",
+
+        "--width", str(PREVIEW_W),
+
+        "--height", str(PREVIEW_H),
+
+        "--codec", "yuv420",
+
+        "--nopreview",
+
+        "--autofocus-mode", "continuous",
+
+        "--autofocus-speed", AUTOFOCUS_SPEED,
+
+        "--mode", FULL_SENSOR_MODE,
+
+        "--roi", FULL_SENSOR_ROI,
+
+        "-o", "-"
+
+    ]
+
+    
+
+    print("=== INICIANDO CÂMERA (PREVIEW REALTIME) ===")
+
+    print(f"Classe inicial ativa: {selected_class.upper()}")
+
+    print("Teclas: 1=organico | 2=rejeito | 3=reciclavel | 4=reciclavel_seco")
+
+    print("SPACE = Captura | Q = Sair")
+
+
+
+    # Inicia o stream em segundo plano
+
+    pipe = subprocess.Popen(cmd, stdout=subprocess.PIPE, bufsize=10**6)
+
+
 
     try:
+
         while True:
-            frame_bgr = capture_frame(picam2)
 
-            # Reduz para exibição (só na tela, arquivo salvo em alta resolução)
-            display = cv2.resize(frame_bgr, DISPLAY_SIZE)
+            # Tamanho do frame em bytes (YUV420)
 
-            counts = {name: count_existing(name) for name in CLASSES}
-            draw_hud(display, selected_class, counts, saved_message, message_timer)
-            if message_timer > 0:
-                message_timer -= 1
+            frame_size = PREVIEW_W * PREVIEW_H + (PREVIEW_W * PREVIEW_H // 2)
 
-            cv2.imshow("Master Trash - Coleta de Imagens", display)
+            raw_image = pipe.stdout.read(frame_size)
+
+            
+
+            if len(raw_image) != frame_size:
+
+                continue
+
+
+
+            # Converte os bytes da memória direto para imagem BGR (OpenCV)
+
+            yuv = np.frombuffer(raw_image, dtype=np.uint8).reshape((PREVIEW_H + PREVIEW_H // 2, PREVIEW_W))
+
+            frame = cv2.cvtColor(yuv, cv2.COLOR_YUV2BGR_I420)
+
+
+
+            # Desenha um texto simples na tela indicando a classe atual
+
+            cv2.putText(frame, f"CLASSE ATUAL: {selected_class.upper()}", 
+
+                        (15, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
+
+            cv2.putText(frame, "[ESPACO] TIRA FOTO", 
+
+                        (15, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+
+
+
+            cv2.imshow("Master Trash - Preview", frame)
+
             key = cv2.waitKey(1) & 0xFF
 
+
+
             if key == ord("q"):
+
                 break
+
             elif key in SELECT_MAP:
+
                 selected_class = SELECT_MAP[key]
-                print(f"[CLASSE] {selected_class.upper()} selecionada")
+
+                print(f"[CLASSE CHANGED] Agora salvando em: {selected_class.upper()}")
+
             elif key == ord(" "):
-                if selected_class is None:
-                    print("[AVISO] Selecione uma classe antes de salvar.")
-                else:
-                    path          = save_image(frame_bgr, selected_class)
-                    saved_message = f"Salvo: {os.path.basename(path)}"
-                    message_timer = 80
-                    print(f"[OK] {path}")
+
+                # Para o preview para liberar o hardware da câmera
+
+                pipe.terminate()
+
+                pipe.wait()
+
+                
+
+                # Tira a foto oficial
+
+                capturar_foto_real(selected_class)
+
+                
+
+                # Reinicia o preview fluido na hora
+
+                pipe = subprocess.Popen(cmd, stdout=subprocess.PIPE, bufsize=10**6)
+
+
 
     finally:
-        picam2.stop()
+
+        pipe.terminate()
+
         cv2.destroyAllWindows()
-        print("\n--- Resumo ---")
-        for name in CLASSES:
-            print(f"  {name}: {count_existing(name)} imagens")
-        print("Coleta encerrada.\n")
+
+        print("\nPrograma encerrado.")
+
 
 
 if __name__ == "__main__":
+
     main()

@@ -1,25 +1,31 @@
 """
 scripts/test_camera_model.py
 
-Teste em tempo real: captura com Picamera2 e executa inferência TFLite.
+Teste em tempo real: captura com rpicam-vid e executa inferência TFLite.
 Exibe predição, confiança e FPS. Pressione Q para sair.
 
 Execute de qualquer diretório:
     python scripts/test_camera_model.py
 """
 
+import subprocess
 import time
-import numpy as np
-import cv2
 from pathlib import Path
-from picamera2 import Picamera2
+
+import cv2
+import numpy as np
+
 from tflite_runtime.interpreter import Interpreter
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 MODEL_PATH   = PROJECT_ROOT / "models" / "model.tflite"
 LABELS_PATH  = PROJECT_ROOT / "models" / "labels.txt"
 
-SENSOR_SIZE  = (2328, 1748)   # modo binned IMX519 — sem crop, sem zoom
+PREVIEW_W, PREVIEW_H = 1280, 960
+FULL_SENSOR_MODE = "4656:3496"
+FULL_SENSOR_ROI = "0,0,1,1"
+AUTOFOCUS_SPEED = "fast"
+FRAME_SIZE = PREVIEW_W * PREVIEW_H + (PREVIEW_W * PREVIEW_H // 2)
 MODEL_SIZE   = (224, 224)     # entrada do TFLite
 DISPLAY_SIZE = (640, 480)     # janela de exibição (resize em software)
 
@@ -53,34 +59,57 @@ def predict(interpreter: Interpreter, image_rgb: np.ndarray):
     return top, float(scores[top])
 
 
-def init_camera() -> Picamera2:
-    picam2 = Picamera2()
+def build_rpicam_vid_cmd() -> list[str]:
+    return [
+        "rpicam-vid",
+        "-t", "0",
+        "--width", str(PREVIEW_W),
+        "--height", str(PREVIEW_H),
+        "--codec", "yuv420",
+        "--nopreview",
+        "--autofocus-mode", "continuous",
+        "--autofocus-speed", AUTOFOCUS_SPEED,
+        "--mode", FULL_SENSOR_MODE,
+        "--roi", FULL_SENSOR_ROI,
+        "-o", "-",
+    ]
 
-    config = picam2.create_preview_configuration(
-        main={"size": SENSOR_SIZE, "format": "XBGR8888"},
-        controls={"FrameRate": 15},
+
+def init_camera() -> subprocess.Popen:
+    pipe = subprocess.Popen(
+        build_rpicam_vid_cmd(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        bufsize=10**6,
     )
-    picam2.configure(config)
-    picam2.start()
 
-    print("Aguardando AWB estabilizar...")
-    time.sleep(3)
+    print("Aguardando camera estabilizar...")
+    time.sleep(1)
     print("Câmera pronta.\n")
 
-    return picam2
+    return pipe
 
 
-def capture_bgr_and_rgb(picam2: Picamera2):
+def capture_bgr_and_rgb(pipe: subprocess.Popen):
     """
-    Retorna (bgr_display, rgb_model) a partir de um único capture_array.
-    XBGR8888 → [:,:,:3] → BGR → resize separado para cada uso.
+    Retorna (bgr_display, rgb_model) a partir de um frame YUV420 do rpicam-vid.
+    YUV420 -> BGR para display e RGB redimensionado para o modelo.
     """
-    raw = picam2.capture_array()           # (1748, 2328, 4) XBGR
-    bgr = raw[:, :, :3]                    # descarta X → BGR
+    if not pipe.stdout:
+        raise RuntimeError("stdout da câmera não está disponível.")
+
+    raw_image = pipe.stdout.read(FRAME_SIZE)
+    if len(raw_image) != FRAME_SIZE:
+        raise RuntimeError("Frame incompleto recebido da câmera.")
+
+    yuv = np.frombuffer(raw_image, dtype=np.uint8).reshape(
+        (PREVIEW_H + PREVIEW_H // 2, PREVIEW_W)
+    )
+    bgr = cv2.cvtColor(yuv, cv2.COLOR_YUV2BGR_I420)
+    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
 
     bgr_display = cv2.resize(bgr, DISPLAY_SIZE)
-    bgr_model   = cv2.resize(bgr, MODEL_SIZE)
-    rgb_model   = cv2.cvtColor(bgr_model, cv2.COLOR_BGR2RGB)
+    rgb_model   = cv2.resize(rgb, MODEL_SIZE)
 
     return bgr_display, rgb_model
 
@@ -112,13 +141,13 @@ def main():
     interpreter = load_interpreter(MODEL_PATH)
     print(f"Modelo carregado. Classes: {labels}")
 
-    picam2    = init_camera()
+    pipe      = init_camera()
     prev_time = time.time()
     print("Pressione Q para sair.")
 
     try:
         while True:
-            bgr_display, rgb_model = capture_bgr_and_rgb(picam2)
+            bgr_display, rgb_model = capture_bgr_and_rgb(pipe)
 
             top_index, confidence = predict(interpreter, rgb_model)
             label = labels[top_index]
@@ -134,7 +163,12 @@ def main():
                 break
 
     finally:
-        picam2.stop()
+        pipe.terminate()
+        try:
+            pipe.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pipe.kill()
+            pipe.wait()
         cv2.destroyAllWindows()
         print("Encerrado.")
 
