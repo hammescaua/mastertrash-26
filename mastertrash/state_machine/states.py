@@ -6,7 +6,7 @@ que controla as transições de forma explícita e segura.
 """
 
 from enum import Enum, auto
-from utils.logger import log, log_error
+from mastertrash.utils.logger import log, log_error
 
 
 class State(Enum):

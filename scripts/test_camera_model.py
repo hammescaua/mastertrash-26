@@ -1,12 +1,20 @@
 """
-scripts/test_camera_model.py
+Master Trash 2026
 
-Teste em tempo real: captura com rpicam-vid e executa inferência TFLite.
-Exibe predição, confiança e FPS. Pressione Q para sair.
+Real-time inference using Raspberry Pi Camera + TensorFlow Lite
 
-Execute de qualquer diretório:
-    python scripts/test_camera_model.py
+Compatible with:
+    Raspberry Pi 5
+    MobileNetV2
+    FP32
+    FP16
+    INT8
+
+Author:
+    Master Trash Team
 """
+
+from __future__ import annotations
 
 import subprocess
 import time
@@ -14,164 +22,756 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+from ai_edge_litert.interpreter import Interpreter
 
-from tflite_runtime.interpreter import Interpreter
+# ==========================================================
+# PROJECT
+# ==========================================================
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-MODEL_PATH   = PROJECT_ROOT / "models" / "model.tflite"
-LABELS_PATH  = PROJECT_ROOT / "models" / "labels.txt"
+ROOT = Path(__file__).resolve().parent.parent
 
-PREVIEW_W, PREVIEW_H = 1280, 960
+MODELS_DIR = ROOT / "models"
+
+LABELS_PATH = MODELS_DIR / "labels.txt"
+
+# ==========================================================
+# CAMERA
+# ==========================================================
+
+PREVIEW_WIDTH = 1280
+PREVIEW_HEIGHT = 960
+
+# Mesmo modo de sensor cheio (full-sensor) usado em scripts/collect_images.py,
+# senão o rpicam-vid escolhe um crop diferente do sensor pro campo de visão.
 FULL_SENSOR_MODE = "4656:3496"
 FULL_SENSOR_ROI = "0,0,1,1"
-AUTOFOCUS_SPEED = "fast"
-FRAME_SIZE = PREVIEW_W * PREVIEW_H + (PREVIEW_W * PREVIEW_H // 2)
-MODEL_SIZE   = (224, 224)     # entrada do TFLite
-DISPLAY_SIZE = (640, 480)     # janela de exibição (resize em software)
 
-COLOR_OK   = (0, 255, 0)
-COLOR_WARN = (0, 100, 255)
-COLOR_INFO = (255, 255, 255)
+DISPLAY_WIDTH = 640
+DISPLAY_HEIGHT = 480
+
+MODEL_SIZE = (224, 224)
+
+FRAME_SIZE = (
+    PREVIEW_WIDTH
+    * PREVIEW_HEIGHT
+    * 3
+    // 2
+)
+
+# ==========================================================
+# AI
+# ==========================================================
 
 CONFIDENCE_THRESHOLD = 0.70
 
+# Foco manual fixo (dioptrias) — mesmo valor de LENS_POSITION usado em
+# scripts/collect_images.py para montar o dataset. Autofoco contínuo focaria
+# numa distância diferente da que o modelo foi treinado.
+LENS_POSITION = 10.0
 
-def load_labels(path: Path) -> list:
-    with open(path, "r") as f:
-        return [line.strip() for line in f.readlines()]
+# ==========================================================
+# SERIAL (Arduino) - opcional, só para debug manual
+# ==========================================================
 
+ENABLE_SERIAL = False
 
-def load_interpreter(model_path: Path) -> Interpreter:
-    interp = Interpreter(model_path=str(model_path))
-    interp.allocate_tensors()
-    return interp
+SERIAL_PORT = "/dev/ttyACM0"
 
+BAUDRATE = 9600
 
-def predict(interpreter: Interpreter, image_rgb: np.ndarray):
-    input_details  = interpreter.get_input_details()
-    output_details = interpreter.get_output_details()
-    img = image_rgb.astype(np.float32) / 255.0
-    img = np.expand_dims(img, axis=0)
-    interpreter.set_tensor(input_details[0]["index"], img)
-    interpreter.invoke()
-    scores = interpreter.get_tensor(output_details[0]["index"])[0]
-    top    = int(np.argmax(scores))
-    return top, float(scores[top])
+# ==========================================================
+# COLORS
+# ==========================================================
 
+GREEN = (0,255,0)
+ORANGE = (0,140,255)
+WHITE = (255,255,255)
+RED = (0,0,255)
 
-def build_rpicam_vid_cmd() -> list[str]:
+# ==========================================================
+# LABELS
+# ==========================================================
+
+def load_labels(path: Path) -> list[str]:
+
+    if not path.exists():
+        raise FileNotFoundError(path)
+
     return [
-        "rpicam-vid",
-        "-t", "0",
-        "--width", str(PREVIEW_W),
-        "--height", str(PREVIEW_H),
-        "--codec", "yuv420",
-        "--nopreview",
-        "--autofocus-mode", "continuous",
-        "--autofocus-speed", AUTOFOCUS_SPEED,
-        "--mode", FULL_SENSOR_MODE,
-        "--roi", FULL_SENSOR_ROI,
-        "-o", "-",
+
+        x.strip()
+
+        for x in path.read_text().splitlines()
+
+        if x.strip()
+
     ]
 
+# ==========================================================
+# MODEL DISCOVERY
+# ==========================================================
 
-def init_camera() -> subprocess.Popen:
-    pipe = subprocess.Popen(
-        build_rpicam_vid_cmd(),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        bufsize=10**6,
+def discover_model() -> Path:
+
+    candidates = [
+
+        MODELS_DIR / "model_fp16.tflite",
+
+        MODELS_DIR / "model_fp32.tflite",
+
+        MODELS_DIR / "model_int8.tflite",
+
+        MODELS_DIR / "model.tflite",
+
+    ]
+
+    for model in candidates:
+
+        if model.exists():
+
+            print(f"Modelo encontrado: {model.name}")
+
+            return model
+
+    raise FileNotFoundError(
+        "Nenhum modelo TFLite encontrado em " + str(MODELS_DIR)
     )
 
-    print("Aguardando camera estabilizar...")
-    time.sleep(1)
-    print("Câmera pronta.\n")
+# ==========================================================
+# CAMERA CLASS
+# ==========================================================
 
-    return pipe
+class RaspberryCamera:
+
+    def __init__(self):
+
+        self.pipe = None
+
+    def command(self):
+
+        return [
+
+            "rpicam-vid",
+
+            "-t","0",
+
+            "--nopreview",
+
+            "--codec","yuv420",
+
+            "--width",str(PREVIEW_WIDTH),
+
+            "--height",str(PREVIEW_HEIGHT),
+
+            "--autofocus-mode","manual",
+
+            "--lens-position",f"{LENS_POSITION:.2f}",
+
+            "--mode",FULL_SENSOR_MODE,
+
+            "--roi",FULL_SENSOR_ROI,
+
+            "-o","-"
+
+        ]
+
+    def start(self):
+
+        print("Inicializando câmera...")
+
+        self.pipe = subprocess.Popen(
+
+            self.command(),
+
+            stdout=subprocess.PIPE,
+
+            stderr=subprocess.DEVNULL,
+
+            bufsize=10**7
+
+        )
+
+        time.sleep(1)
+
+        print("✓ Câmera pronta.")
+
+    def read(self):
+
+        if self.pipe is None:
+
+            raise RuntimeError("Camera não iniciada.")
+
+        raw = self.pipe.stdout.read(FRAME_SIZE)
+
+        if len(raw) != FRAME_SIZE:
+
+            raise RuntimeError("Frame inválido.")
+
+        yuv = np.frombuffer(
+
+            raw,
+
+            dtype=np.uint8
+
+        ).reshape(
+
+            (
+
+                PREVIEW_HEIGHT + PREVIEW_HEIGHT//2,
+
+                PREVIEW_WIDTH
+
+            )
+
+        )
+
+        bgr = cv2.cvtColor(
+
+            yuv,
+
+            cv2.COLOR_YUV2BGR_I420
+
+        )
+
+        rgb = cv2.cvtColor(
+
+            bgr,
+
+            cv2.COLOR_BGR2RGB
+
+        )
+
+        return bgr, rgb
+
+    def stop(self):
+
+        if self.pipe is not None:
+
+            self.pipe.terminate()
+
+            try:
+
+                self.pipe.wait(timeout=2)
+
+            except subprocess.TimeoutExpired:
+
+                self.pipe.kill()
+
+# ==========================================================
+# TFLITE CLASSIFIER
+# ==========================================================
+
+class TFLiteClassifier:
+
+    def __init__(self, model_path: Path):
+
+        print("Carregando modelo...")
+
+        self.interpreter = Interpreter(
+
+            model_path=str(model_path)
+
+        )
+
+        self.interpreter.allocate_tensors()
+
+        self.input_details = self.interpreter.get_input_details()[0]
+
+        self.output_details = self.interpreter.get_output_details()[0]
+
+        self.input_index = self.input_details["index"]
+
+        self.output_index = self.output_details["index"]
+
+        self.input_dtype = self.input_details["dtype"]
+
+        self.output_dtype = self.output_details["dtype"]
+
+        print("✓ Modelo carregado")
+
+        print("Input dtype :", self.input_dtype)
+
+        print("Output dtype:", self.output_dtype)
+
+    # -----------------------------------------------------
+
+    def preprocess(self, rgb):
+
+        img = cv2.resize(
+
+            rgb,
+
+            MODEL_SIZE,
+
+            interpolation=cv2.INTER_AREA
+
+        )
+
+        if self.input_dtype == np.float32:
+
+            # O modelo (scripts/train_model.py) já embute
+            # mobilenet_v2.preprocess_input como camada, então os pixels
+            # crus 0-255 são normalizados dentro do próprio grafo TFLite.
+            # Normalizar de novo aqui geraria uma dupla normalização.
+            img = img.astype(np.float32)
+
+        elif self.input_dtype == np.uint8:
+
+            img = img.astype(np.uint8)
+
+        else:
+
+            raise RuntimeError(
+
+                f"Dtype não suportado: {self.input_dtype}"
+
+            )
+
+        return np.expand_dims(
+
+            img,
+
+            axis=0
+
+        )
+
+    # -----------------------------------------------------
+
+    def predict(self, rgb):
+
+        img = self.preprocess(rgb)
+
+        self.interpreter.set_tensor(
+
+            self.input_index,
+
+            img
+
+        )
+
+        start = time.perf_counter()
+
+        self.interpreter.invoke()
+
+        inference_ms = (
+
+            time.perf_counter()
+
+            - start
+
+        ) * 1000
+
+        scores = self.interpreter.get_tensor(
+
+            self.output_index
+
+        )[0]
+
+        if scores.dtype != np.float32:
+
+            scores = scores.astype(np.float32)
+
+        ranking = np.argsort(scores)[::-1]
+
+        return {
+
+            "top1": int(ranking[0]),
+
+            "top2": int(ranking[1]),
+
+            "confidence": float(scores[ranking[0]]),
+
+            "scores": scores,
+
+            "time_ms": inference_ms
+
+        }
+# ==========================================================
+# FPS COUNTER
+# ==========================================================
+
+class FPSCounter:
+
+    def __init__(self):
+
+        self.last = time.perf_counter()
+        self.fps = 0.0
+
+    def update(self):
+
+        now = time.perf_counter()
+
+        current = 1.0 / max(now - self.last, 1e-6)
+
+        self.last = now
+
+        # Média móvel para deixar o FPS estável
+        self.fps = self.fps * 0.90 + current * 0.10
+
+        return self.fps
 
 
-def capture_bgr_and_rgb(pipe: subprocess.Popen):
-    """
-    Retorna (bgr_display, rgb_model) a partir de um frame YUV420 do rpicam-vid.
-    YUV420 -> BGR para display e RGB redimensionado para o modelo.
-    """
-    if not pipe.stdout:
-        raise RuntimeError("stdout da câmera não está disponível.")
+# ==========================================================
+# HUD
+# ==========================================================
 
-    raw_image = pipe.stdout.read(FRAME_SIZE)
-    if len(raw_image) != FRAME_SIZE:
-        raise RuntimeError("Frame incompleto recebido da câmera.")
+class HUD:
 
-    yuv = np.frombuffer(raw_image, dtype=np.uint8).reshape(
-        (PREVIEW_H + PREVIEW_H // 2, PREVIEW_W)
-    )
-    bgr = cv2.cvtColor(yuv, cv2.COLOR_YUV2BGR_I420)
-    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+    def __init__(self, labels):
 
-    bgr_display = cv2.resize(bgr, DISPLAY_SIZE)
-    rgb_model   = cv2.resize(rgb, MODEL_SIZE)
+        self.labels = labels
 
-    return bgr_display, rgb_model
+    def draw_bar(
+        self,
+        image,
+        x,
+        y,
+        width,
+        height,
+        percent,
+        color
+    ):
+
+        cv2.rectangle(
+            image,
+            (x, y),
+            (x + width, y + height),
+            WHITE,
+            2
+        )
+
+        filled = int(width * percent)
+
+        cv2.rectangle(
+            image,
+            (x, y),
+            (x + filled, y + height),
+            color,
+            -1
+        )
+
+    def draw(self, frame, result, fps):
+
+        display = cv2.resize(
+            frame,
+            (DISPLAY_WIDTH, DISPLAY_HEIGHT)
+        )
+
+        label1 = self.labels[result["top1"]]
+        label2 = self.labels[result["top2"]]
+
+        confidence = result["confidence"]
+
+        inference = result["time_ms"]
+
+        scores = result["scores"]
+
+        if confidence >= CONFIDENCE_THRESHOLD:
+            color = GREEN
+            status = "READY"
+        else:
+            color = ORANGE
+            status = "LOW CONFIDENCE"
+
+        cv2.putText(
+            display,
+            "MASTER TRASH",
+            (15,35),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.9,
+            WHITE,
+            2
+        )
+
+        cv2.putText(
+            display,
+            f"Prediction: {label1.upper()}",
+            (15,75),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.75,
+            color,
+            2
+        )
+
+        cv2.putText(
+            display,
+            f"Confidence: {confidence*100:.1f} %",
+            (15,110),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.65,
+            WHITE,
+            2
+        )
+
+        self.draw_bar(
+            display,
+            15,
+            125,
+            250,
+            20,
+            confidence,
+            color
+        )
+
+        cv2.putText(
+            display,
+            f"Second: {label2} ({scores[result['top2']]*100:.1f}%)",
+            (15,180),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.60,
+            WHITE,
+            2
+        )
+
+        cv2.putText(
+            display,
+            f"FPS: {fps:.1f}",
+            (15,220),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.60,
+            WHITE,
+            2
+        )
+
+        cv2.putText(
+            display,
+            f"Inference: {inference:.1f} ms",
+            (15,255),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.60,
+            WHITE,
+            2
+        )
+
+        cv2.putText(
+            display,
+            f"Status: {status}",
+            (15,290),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.70,
+            color,
+            2
+        )
+
+        return display
 
 
-def draw_hud(display, label, confidence, fps):
-    h     = display.shape[0]
-    color = COLOR_OK if confidence >= CONFIDENCE_THRESHOLD else COLOR_WARN
+# ==========================================================
+# OPTIONAL SERIAL (Arduino)
+# ==========================================================
 
-    cv2.putText(display, f"Prediction:  {label.upper()}",
-                (10, 35), cv2.FONT_HERSHEY_SIMPLEX, 0.85, color, 2)
-    cv2.putText(display, f"Confidence:  {confidence * 100:.1f}%",
-                (10, 70), cv2.FONT_HERSHEY_SIMPLEX, 0.85, color, 2)
-    cv2.putText(display, f"FPS:         {fps:.1f}",
-                (10, 105), cv2.FONT_HERSHEY_SIMPLEX, 0.75, COLOR_INFO, 2)
+class Arduino:
 
-    if confidence < CONFIDENCE_THRESHOLD:
-        cv2.putText(display, "BAIXA CONFIANCA — reposicione o objeto",
-                    (10, h - 20), cv2.FONT_HERSHEY_SIMPLEX, 0.6, COLOR_WARN, 2)
+    def __init__(self):
+
+        self.serial = None
+
+        if not ENABLE_SERIAL:
+            return
+
+        try:
+
+            import serial
+
+            self.serial = serial.Serial(
+                SERIAL_PORT,
+                BAUDRATE,
+                timeout=1
+            )
+
+            print("Arduino conectado.")
+
+        except Exception as e:
+
+            print("Não foi possível conectar ao Arduino.")
+
+            print(e)
+
+    def send(self, text):
+
+        if self.serial is None:
+            return
+
+        try:
+
+            self.serial.write(
+                (text + "\n").encode()
+            )
+
+        except Exception:
+            pass
+
+    def close(self):
+
+        if self.serial is not None:
+            self.serial.close()
+
+
+# ==========================================================
+# APPLICATION
+# ==========================================================
+
+class Application:
+
+    def __init__(self):
+
+        self.labels = load_labels(LABELS_PATH)
+
+        self.camera = RaspberryCamera()
+
+        self.classifier = TFLiteClassifier(discover_model())
+
+        self.fps = FPSCounter()
+
+        self.hud = HUD(self.labels)
+
+        self.arduino = Arduino()
+
+    def start(self):
+
+        self.camera.start()
+
+        print()
+
+        print("=" * 60)
+        print("MASTER TRASH READY")
+        print("=" * 60)
+        print()
+
+        print("Pressione Q para sair.\n")
+
+    def run(self):
+
+        while True:
+
+            try:
+
+                frame_bgr, frame_rgb = self.camera.read()
+
+                result = self.classifier.predict(frame_rgb)
+
+                fps = self.fps.update()
+
+                screen = self.hud.draw(
+                    frame_bgr,
+                    result,
+                    fps
+                )
+
+                confidence = result["confidence"]
+
+                label = self.labels[result["top1"]]
+
+                if confidence >= CONFIDENCE_THRESHOLD:
+
+                    self.arduino.send(label)
+
+                else:
+
+                    self.arduino.send("unknown")
+
+                cv2.imshow(
+                    "Master Trash AI",
+                    screen
+                )
+
+                key = cv2.waitKey(1) & 0xFF
+
+                if key == ord("q"):
+
+                    break
+
+            except KeyboardInterrupt:
+
+                break
+
+            except RuntimeError as e:
+
+                print(e)
+
+                print("Tentando recuperar câmera...")
+
+                try:
+
+                    self.camera.stop()
+
+                except Exception:
+                    pass
+
+                time.sleep(1)
+
+                self.camera.start()
+
+            except Exception as e:
+
+                print()
+
+                print("Erro:")
+
+                print(e)
+
+                print()
+
+                time.sleep(0.5)
+
+        self.camera.stop()
+
+        self.arduino.close()
+
+        cv2.destroyAllWindows()
+
+
+# ==========================================================
+# MAIN
+# ==========================================================
+
+def print_header():
+
+    print()
+
+    print("=" * 60)
+
+    print("MASTER TRASH 2026")
+
+    print("Real Time AI Classification")
+
+    print("=" * 60)
+
+    print()
+
+
+def check_files():
+
+    if not LABELS_PATH.exists():
+
+        raise FileNotFoundError(
+
+            f"Arquivo não encontrado:\n{LABELS_PATH}"
+
+        )
+
+    discover_model()
 
 
 def main():
-    if not MODEL_PATH.exists() or not LABELS_PATH.exists():
-        print("Modelo ou labels nao encontrado.")
-        print(f"  Esperado: {MODEL_PATH}")
-        print("  Execute scripts/export_tflite.py primeiro.")
-        return
 
-    labels      = load_labels(LABELS_PATH)
-    interpreter = load_interpreter(MODEL_PATH)
-    print(f"Modelo carregado. Classes: {labels}")
+    print_header()
 
-    pipe      = init_camera()
-    prev_time = time.time()
-    print("Pressione Q para sair.")
+    check_files()
 
-    try:
-        while True:
-            bgr_display, rgb_model = capture_bgr_and_rgb(pipe)
+    app = Application()
 
-            top_index, confidence = predict(interpreter, rgb_model)
-            label = labels[top_index]
+    app.start()
 
-            now       = time.time()
-            fps       = 1.0 / max(now - prev_time, 1e-6)
-            prev_time = now
+    app.run()
 
-            draw_hud(bgr_display, label, confidence, fps)
-            cv2.imshow("Master Trash - Teste em Tempo Real", bgr_display)
+    print()
 
-            if cv2.waitKey(1) & 0xFF == ord("q"):
-                break
+    print("Aplicação encerrada.")
 
-    finally:
-        pipe.terminate()
-        try:
-            pipe.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            pipe.kill()
-            pipe.wait()
-        cv2.destroyAllWindows()
-        print("Encerrado.")
+    print()
 
 
 if __name__ == "__main__":
+
     main()

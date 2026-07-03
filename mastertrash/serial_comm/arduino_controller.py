@@ -7,8 +7,8 @@ Lê mensagens recebidas e envia comandos de controle do servo.
 
 import serial
 import time
-from hardware.commands import OBJECT_DETECTED
-from utils.logger import log, log_error
+from mastertrash.hardware.commands import OBJECT_DETECTED
+from mastertrash.utils.logger import log, log_error
 
 
 class ArduinoController:
@@ -54,6 +54,13 @@ class ArduinoController:
         if message:
             log(f"Serial recebido: {message}")
         return message == OBJECT_DETECTED
+
+    def flush_input(self):
+        """Descarta mensagens antigas acumuladas no buffer (ex: OBJECT_DETECTED
+        que chegou enquanto o app estava ocupado esperando o servo), pra não
+        disparar um novo ciclo instantaneamente ao voltar pro IDLE."""
+        if self.connection:
+            self.connection.reset_input_buffer()
 
     def disconnect(self):
         if self.connection and self.connection.is_open:

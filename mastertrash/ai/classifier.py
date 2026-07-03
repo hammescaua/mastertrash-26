@@ -7,8 +7,8 @@ Retorna a classe prevista e o nível de confiança.
 
 import numpy as np
 from pathlib import Path
-from tflite_runtime.interpreter import Interpreter
-from utils.logger import log, log_error
+from ai_edge_litert.interpreter import Interpreter
+from mastertrash.utils.logger import log, log_error
 
 
 class WasteClassifier:
@@ -44,8 +44,10 @@ class WasteClassifier:
             return False
 
     def preprocess(self, image: np.ndarray) -> np.ndarray:
-        # Normaliza para [0, 1] e adiciona dimensão de batch
-        image = image.astype(np.float32) / 255.0
+        # O modelo já embute mobilenet_v2.preprocess_input como camada
+        # (ver scripts/train_model.py), então aqui só convertemos o dtype
+        # e adicionamos a dimensão de batch — sem normalizar de novo.
+        image = image.astype(np.float32)
         return np.expand_dims(image, axis=0)
 
     def predict(self, image: np.ndarray) -> np.ndarray:
@@ -61,4 +63,20 @@ class WasteClassifier:
         confidence = float(scores[top_index])
         label = self.labels[top_index]
         log(f"Predição: {label} ({confidence * 100:.1f}%)")
+        return label, confidence
+
+    def get_top_prediction_averaged(self, images: list) -> tuple[str, float]:
+        """
+        Roda a inferência em vários frames (capturados em instantes ligeiramente
+        diferentes) e tira a média das probabilidades antes de decidir.
+        Suaviza um frame único ruim/borrado (objeto ainda em movimento, luz
+        variando etc.), o que tende a estabilizar a confiança final.
+        """
+        all_scores = np.stack([self.predict(image) for image in images])
+        avg_scores = all_scores.mean(axis=0)
+
+        top_index = int(np.argmax(avg_scores))
+        confidence = float(avg_scores[top_index])
+        label = self.labels[top_index]
+        log(f"Predição (média de {len(images)} frames): {label} ({confidence * 100:.1f}%)")
         return label, confidence

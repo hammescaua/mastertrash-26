@@ -14,6 +14,11 @@ MOVE_PLASTIC = "MOVE_PLASTIC"
 MOVE_METAL   = "MOVE_METAL"
 MOVE_ORGANIC = "MOVE_ORGANIC"
 
+# Destrava o sensor do Arduino depois de um erro/confiança baixa. Sem isso,
+# o Arduino fica esperando pra sempre um MOVE_* que nunca chega e nunca mais
+# detecta um novo objeto (ver state_machine ERROR_STATE em main.py).
+RESET = "RESET"
+
 # Mapeamento: classe do modelo -> comando serial
 CLASS_TO_COMMAND = {
     "paper":   MOVE_PAPER,

@@ -1,4 +1,0 @@
-paper
-plastic
-metal
-organic

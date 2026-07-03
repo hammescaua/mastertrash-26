@@ -6,6 +6,7 @@ arducam/
 
 # Ambiente virtual
 venv/
+.venv/
 
 # Modelos treinados
 models/
@@ -17,5 +18,14 @@ __pycache__/
 # VSCode
 .vscode/
 
-# Logs
+# Logs e saídas de treino (regeneráveis via scripts/train_model.py)
 *.log
+logs/
+plots/
+debug_images/
+
+.agents/
+
+.claude/
+
+requirements.txt
